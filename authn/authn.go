@@ -55,6 +55,12 @@ type Provider interface {
 // credential, letting the interceptor fall through to the next provider.
 var ErrUnrecognized = errors.New("credential not recognized")
 
+// ErrExpired is returned by KeySet.Verify when a token's signature is valid
+// but its exp has passed. Unlike other verification failures it is not
+// collapsed into ErrUnrecognized: expiry is the expected, recoverable
+// failure (fetch a new token), so the caller is told exactly that.
+var ErrExpired = errors.New("token expired")
+
 // Token is a bearer credential: the org it is scoped to ("" = admin, all orgs),
 // an optional expiry (zero = never expires), and whether it may write. Write is
 // opt-in — a token authors only if Write is set; otherwise it is read-only.
@@ -106,8 +112,12 @@ func (p StaticProvider) Authenticate(_ context.Context, header string) (Identity
 
 // JWKSProvider authenticates JWT-shaped credentials against a priompt-auth
 // key set. A credential that is not JWT-shaped, or fails verification, is
-// ErrUnrecognized — verification failures fall through to the chain's generic
-// rejection rather than leaking why.
+// ErrUnrecognized: verification failures fall through to the chain's generic
+// rejection rather than leaking why. The one exception is a token whose
+// signature is valid but whose exp has passed. That is reported as "token
+// expired", because the caller already holds a genuine token and needs to know
+// to fetch a new one. The signature is checked first, so a forged token can
+// never reach that message.
 type JWKSProvider struct {
 	Keys *KeySet
 }
@@ -124,6 +134,9 @@ func (p JWKSProvider) Authenticate(_ context.Context, header string) (Identity, 
 	}
 	c, err := p.Keys.Verify(raw)
 	if err != nil {
+		if errors.Is(err, ErrExpired) {
+			return Identity{}, status.Error(codes.Unauthenticated, "token expired")
+		}
 		return Identity{}, ErrUnrecognized
 	}
 	return Identity{Sub: c.Sub, Org: c.Org, Write: c.RW, Expires: time.Unix(c.Exp, 0)}, nil
